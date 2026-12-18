@@ -418,6 +418,9 @@ let push n = simple_command [ "push"; string_of_int n ]
 (** Pop a scope. *)
 let pop n = simple_command [ "pop"; string_of_int n ]
 
+(** Reset assertions while keeping global declarations. *)
+let reset_assertions = simple_command [ "reset-assertions" ]
+
 (** [declare_sort name arity] declares a type [name], which expect
     [arity] type parameters. *)
 let declare_sort f arity = app_ "declare-sort" [ atom f; atom (string_of_int arity) ]

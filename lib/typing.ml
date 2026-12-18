@@ -380,6 +380,10 @@ let remove_as = iterM remove_a
 
 let get_solver () : solver t = inspect (fun s -> Option.get s.solver)
 
+let is_known_consistent () : bool t =
+  inspect (fun s ->
+    match s.solver with Some slv -> Solver.is_known_consistent slv | None -> false)
+
 let init_solver () =
   modify (fun s ->
     let c = s.typing_context in

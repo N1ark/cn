@@ -191,4 +191,6 @@ val modify_where : (Where.t -> Where.t) -> unit m
 
 val init_solver : unit -> unit m
 
+val is_known_consistent : unit -> bool m
+
 module WellTyped : WellTyped_intf.S with type 'a t := 'a t

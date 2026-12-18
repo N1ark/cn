@@ -203,6 +203,14 @@ module IndexTerms = struct
     | BT.Bits (sign, sz), Some (Terms.Bits ((sign2, sz2), z), _) ->
       let z = BT.normalise_to_range (sign, sz) (BT.normalise_to_range (sign2, sz2) z) in
       num_lit_ z bt loc
+    | BT.Bits (_, n1), _ when SolverOpt.opt_simp ->
+      (match IT.get_term it with
+       | Cast (BT.Bits (_, n2), inner) ->
+         (match IT.get_bt inner with
+          | BT.Bits (_, _) when BT.equal (IT.get_bt inner) bt && n2 >= n1 -> inner
+          | BT.Bits (_, n0) when n1 <= n2 && n2 <= n0 -> IT (Cast (bt, inner), bt, loc)
+          | _ -> IT (Cast (bt, it), bt, loc))
+       | _ -> IT (Cast (bt, it), bt, loc))
     | _ -> IT (Cast (bt, it), bt, loc)
 
 
@@ -210,6 +218,66 @@ module IndexTerms = struct
     match bt with
     | BT.Bits (sign, sz) -> IT.num_lit_ (BT.normalise_to_range (sign, sz) z) bt
     | _ -> IT.num_lit_ z bt
+
+
+  let bv_mask sz = Z.pred (Z.shift_left Z.one sz)
+
+  let bv_to_unsigned sz z = Z.logand z (bv_mask sz)
+
+  let comm_order a b =
+    (* Put constants on the right; otherwise canonical IT.compare order *)
+    let a_c = Option.is_some (IT.is_const a) in
+    let b_c = Option.is_some (IT.is_const b) in
+    if a_c && not b_c then
+      (b, a)
+    else if (not a_c) && b_c then
+      (a, b)
+    else if IT.compare a b > 0 then
+      (b, a)
+    else
+      (a, b)
+
+
+  (* AC-flatten Add chains over Bits and Integer: collect summands, fold all
+     constants, sort non-constant summands by IT.compare, rebuild canonically. *)
+  let ac_flatten_add bt loc a b =
+    let rec collect (terms, k) t =
+      match IT.get_term t with
+      | Binop (Add, x, y) -> collect (collect (terms, k) x) y
+      | Binop (Sub, x, y) ->
+        (match IT.get_num_z y with
+         | Some zy -> collect (terms, Z.sub k zy) x
+         | None -> (t :: terms, k))
+      | _ ->
+        (match IT.get_num_z t with
+         | Some z -> (terms, Z.add k z)
+         | None -> (t :: terms, k))
+    in
+    let terms, k = collect (collect ([], Z.zero) a) b in
+    let k =
+      match bt with
+      | BT.Bits (s, n) -> BT.normalise_to_range (s, n) k
+      | _ -> k
+    in
+    let sorted = List.sort IT.compare terms in
+    let sum_terms =
+      match sorted with
+      | [] -> num_lit_norm bt k loc
+      | x :: xs ->
+        let base = List.fold_left (fun acc y -> IT (Binop (Add, acc, y), bt, loc)) x xs in
+        if Z.equal k Z.zero then
+          base
+        else
+          IT (Binop (Add, base, num_lit_norm bt k loc), bt, loc)
+    in
+    sum_terms
+
+
+  let is_not_of a b =
+    match IT.get_term a with
+    | Unop (Not, a') -> IT.equal a' b
+    | _ ->
+      (match IT.get_term b with Unop (Not, b') -> IT.equal a b' | _ -> false)
 
 
   let rec simp ?(inline_functions = false) simp_ctxt =
@@ -227,6 +295,7 @@ module IndexTerms = struct
       | Binop (Add, a, b) ->
         let a = aux a in
         let b = aux b in
+        let a, b = if SolverOpt.opt_simp then comm_order a b else (a, b) in
         (match (a, b, IT.get_num_z a, IT.get_num_z b) with
          | _, _, Some i1, Some i2 -> num_lit_norm the_bt (Z.add i1 i2) the_loc
          | IT (Const (Q q1), _, _), IT (Const (Q q2), _, _), _, _ ->
@@ -238,6 +307,27 @@ module IndexTerms = struct
              _,
              _ ) ->
            add_ (c, z_ (Z.add i1 i2) the_loc) the_loc
+         | IT (Binop (Add, c, d), _, _), _, _, Some i2
+           when SolverOpt.opt_simp && Option.is_some (IT.get_num_z d) ->
+           let i1 = Option.get (IT.get_num_z d) in
+           aux (IT (Binop (Add, c, num_lit_norm the_bt (Z.add i1 i2) the_loc), the_bt, the_loc))
+         | IT (Binop (Sub, c, d), _, _), _, _, Some i2
+           when SolverOpt.opt_simp && Option.is_some (IT.get_num_z d) ->
+           let i1 = Option.get (IT.get_num_z d) in
+           aux (IT (Binop (Add, c, num_lit_norm the_bt (Z.sub i2 i1) the_loc), the_bt, the_loc))
+         | IT (Binop (Sub, c, d), _, _), b, _, _
+           when SolverOpt.opt_simp && IT.equal d b ->
+           c
+         | a, IT (Unop (Negate, b'), _, _), _, _
+           when SolverOpt.opt_simp && IT.equal a b' ->
+           num_lit_norm the_bt Z.zero the_loc
+         | IT (Unop (Negate, a'), _, _), b, _, _
+           when SolverOpt.opt_simp && IT.equal a' b ->
+           num_lit_norm the_bt Z.zero the_loc
+         | _, _, _, _ when SolverOpt.opt_simp ->
+           (match the_bt with
+            | BT.Bits _ | BT.Integer -> ac_flatten_add the_bt the_loc a b
+            | _ -> IT (Binop (Add, a, b), the_bt, the_loc))
          | _, _, _, _ -> IT (Binop (Add, a, b), the_bt, the_loc))
       | Binop (Sub, a, b) ->
         let a = aux a in
@@ -245,6 +335,8 @@ module IndexTerms = struct
         (match (a, b, the_bt, IT.get_num_z a, IT.get_num_z b) with
          | _, _, BT.Integer, _, _ when IT.equal a b -> int_ 0 the_loc
          | _, _, BT.Real, _, _ when IT.equal a b -> q_ (0, 1) the_loc
+         | _, _, BT.Bits _, _, _ when SolverOpt.opt_simp && IT.equal a b ->
+           num_lit_norm the_bt Z.zero the_loc
          | _, _, _, Some i1, Some i2 -> num_lit_norm the_bt (Z.sub i1 i2) the_loc
          | IT (Const (Q q1), _, _), IT (Const (Q q2), _, _), _, _, _ ->
            IT (Const (Q (Q.sub q1 q2)), the_bt, the_loc)
@@ -252,10 +344,22 @@ module IndexTerms = struct
          | IT (Binop (Add, c, d), _, _), _, _, _, _ when IT.equal c b ->
            (* (c + d) - b when c = b *)
            d
+         | IT (Binop (Add, c, d), _, _), _, _, _, _
+           when SolverOpt.opt_simp && IT.equal d b ->
+           c
+         | IT (Binop (Add, c, d), _, _), _, _, _, Some i2
+           when SolverOpt.opt_simp && Option.is_some (IT.get_num_z d) ->
+           let i1 = Option.get (IT.get_num_z d) in
+           aux (IT (Binop (Add, c, num_lit_norm the_bt (Z.sub i1 i2) the_loc), the_bt, the_loc))
+         | IT (Binop (Sub, c, d), _, _), _, _, _, Some i2
+           when SolverOpt.opt_simp && Option.is_some (IT.get_num_z d) ->
+           let i1 = Option.get (IT.get_num_z d) in
+           aux (IT (Binop (Sub, c, num_lit_norm the_bt (Z.add i1 i2) the_loc), the_bt, the_loc))
          | _, _, _, _, _ -> IT (Binop (Sub, a, b), the_bt, the_loc))
       | Binop (Mul, a, b) ->
         let a = aux a in
         let b = aux b in
+        let a, b = if SolverOpt.opt_simp then comm_order a b else (a, b) in
         (match (a, b) with
          | _, IT (Const (Z i2), _, _) when Z.equal i2 Z.zero -> int_ 0 the_loc
          | IT (Const (Z i1), _, _), _ when Z.equal i1 Z.zero -> int_ 0 the_loc
@@ -263,6 +367,14 @@ module IndexTerms = struct
          | IT (Const (Z i1), _, _), _ when Z.equal i1 Z.one -> b
          | IT (Const (Z i1), _, _), IT (Const (Z i2), _, _) ->
            IT (Const (Z (Z.mul i1 i2)), the_bt, the_loc)
+         | _ when SolverOpt.opt_simp ->
+           (match (IT.get_num_z a, IT.get_num_z b) with
+            | Some i1, Some i2 -> num_lit_norm the_bt (Z.mul i1 i2) the_loc
+            | Some z, _ when Z.equal z Z.zero -> num_lit_norm the_bt Z.zero the_loc
+            | _, Some z when Z.equal z Z.zero -> num_lit_norm the_bt Z.zero the_loc
+            | Some z, _ when Z.equal z Z.one -> b
+            | _, Some z when Z.equal z Z.one -> a
+            | _ -> IT (Binop (Mul, a, b), the_bt, the_loc))
          | _ -> IT (Binop (Mul, a, b), the_bt, the_loc))
       | Binop (Div, a, b) ->
         let a = aux a in
@@ -311,6 +423,22 @@ module IndexTerms = struct
            when Z.equal y y' && Z.gt y Z.zero ->
            int_ 0 the_loc
          | _, _, _, Some b when Z.equal b Z.one -> int_lit_ 0 the_bt the_loc
+         | _, _, _, Some bz
+           when SolverOpt.opt_simp
+                && Z.gt bz Z.zero
+                && Z.equal (Z.logand bz (Z.pred bz)) Z.zero ->
+           (match the_bt with
+            | BT.Bits (BT.Unsigned, sz) ->
+              let u = bv_to_unsigned sz bz in
+              if Z.gt u Z.zero && Z.equal (Z.logand u (Z.pred u)) Z.zero then
+                aux
+                  (IT
+                     ( Binop (BW_And, a, num_lit_norm the_bt (Z.pred u) the_loc),
+                       the_bt,
+                       the_loc ))
+              else
+                IT (Binop (Mod, a, b), the_bt, the_loc)
+            | _ -> IT (Binop (Mod, a, b), the_bt, the_loc))
          | _ -> IT (Binop (Mod, a, b), the_bt, the_loc))
       | Binop (LT, a, b) ->
         let a = aux a in
@@ -321,16 +449,60 @@ module IndexTerms = struct
            IT (Const (Bool (Z.lt z1 z2)), the_bt, the_loc)
          | IT (Const (Q q1), _, _), IT (Const (Q q2), _, _) ->
            IT (Const (Bool (Q.lt q1 q2)), the_bt, the_loc)
+         | _, _ when SolverOpt.opt_simp ->
+           if IT.equal a b then
+             bool_ false the_loc
+           else (
+             match (IT.get_bt a, IT.get_num_z a, IT.get_num_z b) with
+             | BT.Bits (s, n), Some z1, Some z2 ->
+               let info = (s, n) in
+               let z1 = BT.normalise_to_range info z1 in
+               let z2 = BT.normalise_to_range info z2 in
+               bool_ (Z.lt z1 z2) the_loc
+             | BT.Bits (s, n), _, Some z2 ->
+               let info = (s, n) in
+               let lo, _ = BT.bits_range info in
+               if Z.equal (BT.normalise_to_range info z2) lo then
+                 bool_ false the_loc
+               else
+                 IT (Binop (LT, a, b), the_bt, the_loc)
+             | BT.Bits (s, n), Some z1, _ ->
+               let info = (s, n) in
+               let _, hi = BT.bits_range info in
+               if Z.equal (BT.normalise_to_range info z1) hi then
+                 bool_ false the_loc
+               else
+                 IT (Binop (LT, a, b), the_bt, the_loc)
+             | _ -> IT (Binop (LT, a, b), the_bt, the_loc))
          | _, _ -> IT (Binop (LT, a, b), the_bt, the_loc))
       | Binop (LE, a, b) ->
         let a = aux a in
         let b = aux b in
         let a, b = simp_comp_if_int a b the_loc in
         (match (a, b, IT.get_num_z a, IT.get_num_z b) with
-         | _, _, Some z1, Some z2 -> IT (Const (Bool (Z.leq z1 z2)), the_bt, the_loc)
+         | _, _, Some z1, Some z2 ->
+           (match IT.get_bt a with
+            | BT.Bits (s, n) when SolverOpt.opt_simp ->
+              let info = (s, n) in
+              let z1 = BT.normalise_to_range info z1 in
+              let z2 = BT.normalise_to_range info z2 in
+              IT (Const (Bool (Z.leq z1 z2)), the_bt, the_loc)
+            | _ -> IT (Const (Bool (Z.leq z1 z2)), the_bt, the_loc))
          | IT (Const (Q q1), _, _), IT (Const (Q q2), _, _), _, _ ->
            IT (Const (Bool (Q.leq q1 q2)), the_bt, the_loc)
          | _, _, _, _ when IT.equal a b -> bool_ true the_loc
+         | _, _, Some z1, None when SolverOpt.opt_simp ->
+           (match IT.get_bt a with
+            | BT.Bits (s, n)
+              when Z.equal (BT.normalise_to_range (s, n) z1) (fst (BT.bits_range (s, n))) ->
+              bool_ true the_loc
+            | _ -> IT (Binop (LE, a, b), the_bt, the_loc))
+         | _, _, None, Some z2 when SolverOpt.opt_simp ->
+           (match IT.get_bt a with
+            | BT.Bits (s, n)
+              when Z.equal (BT.normalise_to_range (s, n) z2) (snd (BT.bits_range (s, n))) ->
+              bool_ true the_loc
+            | _ -> IT (Binop (LE, a, b), the_bt, the_loc))
          | ( IT (Binop (Rem, _, IT (Const (Z z1), _, _)), _, _),
              IT (Const (Z z2), _, _),
              _,
@@ -377,22 +549,26 @@ module IndexTerms = struct
       | Binop (And, it1, it2) ->
         let it1 = aux it1 in
         let it2 = aux it2 in
+        let it1, it2 = if SolverOpt.opt_simp then comm_order it1 it2 else (it1, it2) in
         (match (it1, it2) with
          | IT (Const (Bool true), _, _), _ -> it2
          | _, IT (Const (Bool true), _, _) -> it1
          | IT (Const (Bool false), _, _), _ -> bool_ false the_loc
          | _, IT (Const (Bool false), _, _) -> bool_ false the_loc
          | _ when IT.equal it1 it2 -> it1
+         | _ when SolverOpt.opt_simp && is_not_of it1 it2 -> bool_ false the_loc
          | _ -> IT (Binop (And, it1, it2), the_bt, the_loc))
       | Binop (Or, it1, it2) ->
         let it1 = aux it1 in
         let it2 = aux it2 in
+        let it1, it2 = if SolverOpt.opt_simp then comm_order it1 it2 else (it1, it2) in
         (match (it1, it2) with
          | IT (Const (Bool true), _, _), _ -> bool_ true the_loc
          | _, IT (Const (Bool true), _, _) -> bool_ true the_loc
          | IT (Const (Bool false), _, _), _ -> it2
          | _, IT (Const (Bool false), _, _) -> it1
          | _ when IT.equal it1 it2 -> it1
+         | _ when SolverOpt.opt_simp && is_not_of it1 it2 -> bool_ true the_loc
          | _ -> IT (Binop (Or, it1, it2), the_bt, the_loc))
       | Binop (Implies, a, b) ->
         let a = aux a in
@@ -404,13 +580,21 @@ module IndexTerms = struct
           | IT (Const (Bool false), _, _), _ -> IT (Const (Bool true), the_bt, the_loc)
           | _, IT (Const (Bool true), _, _) -> IT (Const (Bool true), the_bt, the_loc)
           | IT (Const (Bool true), _, _), _ -> b
-          | _, IT (Const (Bool false), _, _) -> not_ a the_loc
+          | _, IT (Const (Bool false), _, _) -> aux (not_ a the_loc)
           | _ -> IT (Binop (Implies, a, b), the_bt, the_loc))
       | Unop (op, a) ->
         let a = aux a in
         (match (op, IT.get_term a) with
          | Not, Const (Bool b) -> bool_ (not b) the_loc
          | Not, Unop (Not, x) -> x
+         | Not, Binop (LT, x, y) when SolverOpt.opt_simp ->
+           aux (IT (Binop (LE, y, x), BT.Bool, the_loc))
+         | Not, Binop (LE, x, y) when SolverOpt.opt_simp ->
+           aux (IT (Binop (LT, y, x), BT.Bool, the_loc))
+         | BW_Compl, Unop (BW_Compl, x) when SolverOpt.opt_simp -> x
+         | BW_Compl, Const (Bits ((sign, sz), z)) when SolverOpt.opt_simp ->
+           let u = bv_to_unsigned sz z in
+           num_lit_norm (BT.Bits (sign, sz)) (Z.logxor u (bv_mask sz)) the_loc
          | Negate, Unop (Negate, x) -> x
          | Negate, Const (Z z) -> z_ (Z.neg z) the_loc
          | Negate, Const (Bits ((sign, width), z)) ->
@@ -444,10 +628,23 @@ module IndexTerms = struct
          | IT (Const (Bool true), _, _) -> b
          | IT (Const (Bool false), _, _) -> c
          | _ when IT.equal b c -> b
+         | IT (Unop (Not, a'), _, _) when SolverOpt.opt_simp ->
+           aux (IT (ITE (a', c, b), the_bt, the_loc))
+         | _ when SolverOpt.opt_simp && BT.equal the_bt BT.Bool ->
+           (match (b, c) with
+            | IT (Const (Bool true), _, _), IT (Const (Bool false), _, _) -> a
+            | IT (Const (Bool false), _, _), IT (Const (Bool true), _, _) ->
+              aux (not_ a the_loc)
+            | IT (Const (Bool true), _, _), _ -> aux (or2_ (a, c) the_loc)
+            | _, IT (Const (Bool false), _, _) -> aux (and2_ (a, b) the_loc)
+            | IT (Const (Bool false), _, _), _ -> aux (and2_ (not_ a the_loc, c) the_loc)
+            | _, IT (Const (Bool true), _, _) -> aux (impl_ (a, b) the_loc)
+            | _ -> IT (ITE (a, b, c), the_bt, the_loc))
          | _ -> IT (ITE (a, b, c), the_bt, the_loc))
       | Binop (EQ, a, b) ->
         let a = aux a in
         let b = aux b in
+        let a, b = if SolverOpt.opt_simp then comm_order a b else (a, b) in
         let is_c t = Option.is_some (IT.is_const t) in
         (match (a, b) with
          | _ when IT.equal a b -> IT (Const (Bool true), the_bt, the_loc)
@@ -458,6 +655,32 @@ module IndexTerms = struct
            let z1 = BT.normalise_to_range bits_info1 z1 in
            let z2 = BT.normalise_to_range bits_info2 z2 in
            bool_ (Z.equal z1 z2) the_loc
+         | IT (Const (Bool b1), _, _), IT (Const (Bool b2), _, _) when SolverOpt.opt_simp ->
+           bool_ (Bool.equal b1 b2) the_loc
+         | IT (Const Null, _, _), IT (Const (Pointer _), _, _)
+         | IT (Const (Pointer _), _, _), IT (Const Null, _, _)
+           when SolverOpt.opt_simp ->
+           bool_ false the_loc
+         | IT (Const (Pointer p1), _, _), IT (Const (Pointer p2), _, _)
+           when SolverOpt.opt_simp ->
+           bool_
+             (Z.equal p1.addr p2.addr
+              && ((not !IT.use_vip) || Z.equal p1.alloc_id p2.alloc_id))
+             the_loc
+         | x, IT (Const (Bool true), _, _) when SolverOpt.opt_simp -> x
+         | x, IT (Const (Bool false), _, _) when SolverOpt.opt_simp ->
+           aux (not_ x the_loc)
+         | IT (Unop (Not, x), _, _), IT (Unop (Not, y), _, _) when SolverOpt.opt_simp ->
+           aux (eq_ (x, y) the_loc)
+         | IT (Binop (Add, x1, c1), _, _), IT (Binop (Add, x2, c2), _, _)
+           when SolverOpt.opt_simp && IT.equal x1 x2 ->
+           aux (eq_ (c1, c2) the_loc)
+         | IT (Binop (Add, x1, c1), _, _), x2
+           when SolverOpt.opt_simp && IT.equal x1 x2 ->
+           aux (eq_ (c1, num_lit_norm (IT.get_bt c1) Z.zero the_loc) the_loc)
+         | x2, IT (Binop (Add, x1, c1), _, _)
+           when SolverOpt.opt_simp && IT.equal x1 x2 ->
+           aux (eq_ (c1, num_lit_norm (IT.get_bt c1) Z.zero the_loc) the_loc)
          (* Work-around for https://github.com/Z3Prover/z3/issues/7352 *)
          | ( IT (ArrayShift { base = base1; ct = ct1; index = index1 }, _, _),
              IT (ArrayShift { base = base2; ct = ct2; index = index2 }, _, _) )
@@ -553,6 +776,66 @@ module IndexTerms = struct
           bool_ true the_loc
         else
           IT (Binop (LEPointer, a, b), the_bt, the_loc)
+      | Binop (((BW_And | BW_Or | BW_Xor) as op), a, b) when SolverOpt.opt_simp ->
+        let a = aux a in
+        let b = aux b in
+        let a, b = comm_order a b in
+        (match the_bt with
+         | BT.Bits (sign, sz) ->
+           let mask = bv_mask sz in
+           let norm z = num_lit_norm (BT.Bits (sign, sz)) z the_loc in
+           (match (op, IT.get_num_z a, IT.get_num_z b) with
+            | BW_And, Some z1, Some z2 ->
+              norm (Z.logand (bv_to_unsigned sz z1) (bv_to_unsigned sz z2))
+            | BW_Or, Some z1, Some z2 ->
+              norm (Z.logor (bv_to_unsigned sz z1) (bv_to_unsigned sz z2))
+            | BW_Xor, Some z1, Some z2 ->
+              norm (Z.logxor (bv_to_unsigned sz z1) (bv_to_unsigned sz z2))
+            | BW_And, _, Some z2 when Z.equal (bv_to_unsigned sz z2) Z.zero -> norm Z.zero
+            | BW_And, _, Some z2 when Z.equal (bv_to_unsigned sz z2) mask -> a
+            | BW_And, _, _ when IT.equal a b -> a
+            | BW_Or, _, Some z2 when Z.equal (bv_to_unsigned sz z2) Z.zero -> a
+            | BW_Or, _, Some z2 when Z.equal (bv_to_unsigned sz z2) mask -> norm mask
+            | BW_Or, _, _ when IT.equal a b -> a
+            | BW_Xor, _, Some z2 when Z.equal (bv_to_unsigned sz z2) Z.zero -> a
+            | BW_Xor, _, _ when IT.equal a b -> norm Z.zero
+            | _ -> IT (Binop (op, a, b), the_bt, the_loc))
+         | _ -> IT (Binop (op, a, b), the_bt, the_loc))
+      | Binop (((ShiftLeft | ShiftRight) as op), a, b) when SolverOpt.opt_simp ->
+        let a = aux a in
+        let b = aux b in
+        (match the_bt with
+         | BT.Bits (sign, sz) ->
+           let norm z = num_lit_norm (BT.Bits (sign, sz)) z the_loc in
+           (match (IT.get_num_z a, IT.get_num_z b) with
+            | Some z1, Some z2 ->
+              let u2 = bv_to_unsigned sz z2 in
+              if Z.geq u2 (Z.of_int sz) then (
+                match (op, sign) with
+                | ShiftRight, BT.Signed ->
+                  let s1 = BT.normalise_to_range (Signed, sz) z1 in
+                  norm (if Z.lt s1 Z.zero then Z.minus_one else Z.zero)
+                | _ -> norm Z.zero)
+              else (
+                let sh = Z.to_int u2 in
+                match (op, sign) with
+                | ShiftLeft, _ -> norm (Z.shift_left (bv_to_unsigned sz z1) sh)
+                | ShiftRight, BT.Unsigned ->
+                  norm (Z.shift_right (bv_to_unsigned sz z1) sh)
+                | ShiftRight, BT.Signed ->
+                  let s1 = BT.normalise_to_range (Signed, sz) z1 in
+                  norm (Z.shift_right s1 sh)
+                | _ -> assert false)
+            | _, Some z2 when Z.equal (bv_to_unsigned sz z2) Z.zero -> a
+            | Some z1, _ when Z.equal (bv_to_unsigned sz z1) Z.zero -> norm Z.zero
+            | _ -> IT (Binop (op, a, b), the_bt, the_loc))
+         | _ -> IT (Binop (op, a, b), the_bt, the_loc))
+      | HasAllocId e when SolverOpt.opt_simp ->
+        let e = aux e in
+        (match IT.get_term e with
+         | Const Null -> bool_ false the_loc
+         | Const (Pointer _) -> bool_ true the_loc
+         | _ -> IT (HasAllocId e, the_bt, the_loc))
       | Binop (op, a, b) -> IT (Binop (op, aux a, aux b), the_bt, the_loc)
       | Constructor (ctor, ts) ->
         IT (Constructor (ctor, List.map_snd aux ts), the_bt, the_loc)
@@ -583,8 +866,34 @@ module IndexTerms = struct
          | Some z when Z.equal Z.zero z -> base
          | _ -> IT (ArrayShift { base; ct; index }, the_bt, the_loc))
       | SizeOf ct -> int_lit_ (Memory.size_of_ctype ct) Memory.size_bt the_loc
-      | Representable (ct, t) -> IT (Representable (ct, aux t), the_bt, the_loc)
-      | Good (ct, t) -> IT (Good (ct, aux t), the_bt, the_loc)
+      | Representable (ct, t) ->
+        let t = aux t in
+        if SolverOpt.opt_simp then (
+          match ct with
+          | Sctypes.Integer _ ->
+            let expanded = aux (IT.representable simp_ctxt.global.struct_decls ct t the_loc) in
+            (match IT.get_term expanded with
+             | Const (Bool _) -> expanded
+             | _ -> IT (Representable (ct, t), the_bt, the_loc))
+          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte ->
+            aux (IT.representable simp_ctxt.global.struct_decls ct t the_loc)
+          | _ -> IT (Representable (ct, t), the_bt, the_loc))
+        else
+          IT (Representable (ct, t), the_bt, the_loc)
+      | Good (ct, t) ->
+        let t = aux t in
+        if SolverOpt.opt_simp then (
+          match ct with
+          | Sctypes.Integer _ ->
+            let expanded = aux (IT.good_value simp_ctxt.global.struct_decls ct t the_loc) in
+            (match IT.get_term expanded with
+             | Const (Bool _) -> expanded
+             | _ -> IT (Good (ct, t), the_bt, the_loc))
+          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte ->
+            aux (IT.good_value simp_ctxt.global.struct_decls ct t the_loc)
+          | _ -> IT (Good (ct, t), the_bt, the_loc))
+        else
+          IT (Good (ct, t), the_bt, the_loc)
       | Aligned a -> IT (Aligned { t = aux a.t; align = aux a.align }, the_bt, the_loc)
       | MapConst (index_bt, t) ->
         let t = aux t in

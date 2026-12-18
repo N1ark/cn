@@ -41,6 +41,9 @@ val pop : solver -> int -> unit
     but may be unnecessary https://github.com/rems-project/cerberus/issues/752 *)
 val num_scopes : solver -> int
 
+(** Whether the current solver frame is already known satisfiable (consistent). *)
+val is_known_consistent : solver -> bool
+
 (* Run the solver. Note that we pass the assumptions explicitly even though they are also
    available in the solver context, because CN is going some simplification on its own. *)
 val provable_or_unknown

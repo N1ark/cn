@@ -1047,20 +1047,33 @@ let rec check_pexpr path_cs (pe : BT.t Mu.pexpr) : IT.t m =
     (* TODO: maybe this should go away. It lets us prune the path early, but the
        paths here are usually short, so it may be more useful to just explore it
        than to issue two solver queries. *)
-    (match (provable (LC.T c), provable (LC.T (not_ c loc))) with
-     | `True, `True ->
-       (* inconsistent context: we can prove c and its negation*)
-       return (default_ expect loc)
-     | `True, `False ->
-       (* we can prove c *)
-       check_pexpr path_cs e1
-     | `False, `True ->
-       (* we can prove the negation of c*)
-       check_pexpr path_cs e2
-     | `False, `False ->
-       let@ v1 = check_pexpr (c :: path_cs) e1 in
-       let@ v2 = check_pexpr (not_ c loc :: path_cs) e2 in
-       return (ite_ (c, v1, v2) loc))
+    (if SolverOpt.opt_left_unsat then
+       match provable (LC.T c) with
+       | `True ->
+         SolverOpt.Stats.inc SolverOpt.Stats.left_unsat_skips;
+         check_pexpr path_cs e1
+       | `False ->
+         (match provable (LC.T (not_ c loc)) with
+          | `True -> check_pexpr path_cs e2
+          | `False ->
+            let@ v1 = check_pexpr (c :: path_cs) e1 in
+            let@ v2 = check_pexpr (not_ c loc :: path_cs) e2 in
+            return (ite_ (c, v1, v2) loc))
+     else
+       match (provable (LC.T c), provable (LC.T (not_ c loc))) with
+       | `True, `True ->
+         (* inconsistent context: we can prove c and its negation*)
+         return (default_ expect loc)
+       | `True, `False ->
+         (* we can prove c *)
+         check_pexpr path_cs e1
+       | `False, `True ->
+         (* we can prove the negation of c*)
+         check_pexpr path_cs e2
+       | `False, `False ->
+         let@ v1 = check_pexpr (c :: path_cs) e1 in
+         let@ v2 = check_pexpr (not_ c loc :: path_cs) e2 in
+         return (ite_ (c, v1, v2) loc))
   | PElet (p, e1, e2) ->
     let@ () = WellTyped.ensure_base_type loc ~expect (Mu.bt_of_pexpr e2) in
     let@ () =
@@ -1996,16 +2009,25 @@ let rec check_expr labels (e : BT.t Mu.expr) (k : IT.t -> unit m) : unit m =
       WellTyped.ensure_base_type (Mu.loc_of_pexpr c_pe) ~expect:Bool (Mu.bt_of_pexpr c_pe)
     in
     check_pexpr c_pe (fun carg ->
-      let aux lc _nm e =
+      let aux ?(skip_check = false) lc _nm e =
         let@ () = add_c loc (LC.T lc) in
-        let@ provable = provable loc in
-        let here = Locations.other __LOC__ in
-        match provable (LC.T (bool_ false here)) with
-        | `True -> return ()
-        | `False -> check_expr labels e k
+        if skip_check then (
+          SolverOpt.Stats.inc SolverOpt.Stats.left_unsat_skips;
+          let@ () = check_expr labels e k in
+          return false)
+        else (
+          let@ provable = provable loc in
+          let here = Locations.other __LOC__ in
+          match provable (LC.T (bool_ false here)) with
+          | `True -> return true
+          | `False ->
+            let@ () = check_expr labels e k in
+            return false)
       in
-      let@ () = pure (aux carg "true" e1) in
-      let@ () = pure (aux (not_ carg loc) "false" e2) in
+      let@ pre_consistent = is_known_consistent () in
+      let@ left_unsat = pure (aux carg "true" e1) in
+      let skip_else = SolverOpt.opt_left_unsat && left_unsat && pre_consistent in
+      let@ _ = pure (aux ~skip_check:skip_else (not_ carg loc) "false" e2) in
       return ())
   | Ebound e ->
     let@ () = WellTyped.ensure_base_type (Mu.loc_of_expr e) ~expect (Mu.bt_of_expr e) in
@@ -2271,21 +2293,29 @@ let rec check_expr labels (e : BT.t Mu.expr) (k : IT.t -> unit m) : unit m =
                      Generic !^"Cannot split on forall condition" [@alert "-deprecated"]
                  })
            in
-           let branch it nm =
+           let branch ?(skip_check = false) it nm =
              let@ () = add_c loc (LC.T it) in
              debug 5 (lazy (item ("splitting case " ^ nm) (IT.pp it)));
-             let@ provable = provable loc in
-             let here = Locations.other __LOC__ in
-             match provable (LC.T (bool_ false here)) with
-             | `True ->
-               Pp.debug 5 (lazy (Pp.headline "inconsistent, skipping"));
-               return ()
-             | `False ->
-               Pp.debug 5 (lazy (Pp.headline "consistent, continuing"));
-               loop cn_progs
+             if skip_check then (
+               SolverOpt.Stats.inc SolverOpt.Stats.left_unsat_skips;
+               let@ () = loop cn_progs in
+               return false)
+             else (
+               let@ provable = provable loc in
+               let here = Locations.other __LOC__ in
+               match provable (LC.T (bool_ false here)) with
+               | `True ->
+                 Pp.debug 5 (lazy (Pp.headline "inconsistent, skipping"));
+                 return true
+               | `False ->
+                 Pp.debug 5 (lazy (Pp.headline "consistent, continuing"));
+                 let@ () = loop cn_progs in
+                 return false)
            in
-           let@ () = pure @@ branch it "true" in
-           let@ () = pure @@ branch (not_ it loc) "false" in
+           let@ pre_consistent = is_known_consistent () in
+           let@ left_unsat = pure @@ branch it "true" in
+           let skip_else = SolverOpt.opt_left_unsat && left_unsat && pre_consistent in
+           let@ _ = pure @@ branch ~skip_check:skip_else (not_ it loc) "false" in
            return ()
          | _ ->
            let@ () = aux loc cn_statement in
