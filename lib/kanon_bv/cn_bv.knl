@@ -1,0 +1,12 @@
+(* Standalone Kanon BV/Bool language for CN, reusing Soteria's Lean-verified
+   bool.kn + bv.kn + var.kn modules. *)
+
+[@@@ocaml_types "Types"]
+[@@@ocaml_rules "Rules"]
+[@@@ocaml_open "Kanon_stubs"]
+
+use builtin "bool"
+use "/home/opale/soteria-kanon/wt/vibe-kanon/soteria/lib/bv_values/kanon/encoding"
+use "/home/opale/soteria-kanon/wt/vibe-kanon/soteria/lib/bv_values/kanon/pp"
+use "/home/opale/soteria-kanon/wt/vibe-kanon/soteria/lib/bv_values/kanon/var"
+use "/home/opale/soteria-kanon/wt/vibe-kanon/soteria/lib/bv_values/kanon/bv"

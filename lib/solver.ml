@@ -1306,6 +1306,7 @@ let make globals variable_bindings =
     || SolverOpt.opt_coi
     || SolverOpt.opt_reset
     || SolverOpt.opt_simp
+    || SolverOpt.opt_kanon
     || SolverOpt.opt_eq
     || SolverOpt.opt_trivial_model
   in

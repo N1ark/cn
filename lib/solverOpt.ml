@@ -22,6 +22,8 @@ let opt_reset = env_flag "CN_OPT_RESET"
 
 let opt_simp = env_flag "CN_OPT_SIMP"
 
+let opt_kanon = env_flag "CN_OPT_KANON"
+
 let opt_eq = env_flag "CN_OPT_EQ"
 
 let opt_trivial_model = env_flag "CN_OPT_TRIVIAL_MODEL"
@@ -63,6 +65,8 @@ module Stats = struct
 
   let coi_kept_assumptions = ref 0
 
+  let kanon_rewrites = ref 0
+
   let inc r = r := !r + 1
 
   let add_smt_time dt = smt_time_s := !smt_time_s +. dt
@@ -91,6 +95,7 @@ module Stats = struct
           ("coi_queries", `Int !coi_queries);
           ("coi_total_assumptions", `Int !coi_total_assumptions);
           ("coi_kept_assumptions", `Int !coi_kept_assumptions);
+          ("kanon_rewrites", `Int !kanon_rewrites);
           ("total_time_s", `Float total_time_s)
         ]
     in

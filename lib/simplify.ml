@@ -280,8 +280,8 @@ module IndexTerms = struct
       (match IT.get_term b with Unop (Not, b') -> IT.equal a b' | _ -> false)
 
 
-  let rec simp ?(inline_functions = false) simp_ctxt =
-    let aux it = simp ~inline_functions simp_ctxt it in
+  let rec simp_core ?(inline_functions = false) simp_ctxt =
+    let aux it = simp_core ~inline_functions simp_ctxt it in
     fun it ->
       let the_term = match simp_ctxt.simp_hook it with None -> it | Some it' -> it' in
       let (IT (the_term_, the_bt, the_loc)) = the_term in
@@ -868,28 +868,34 @@ module IndexTerms = struct
       | SizeOf ct -> int_lit_ (Memory.size_of_ctype ct) Memory.size_bt the_loc
       | Representable (ct, t) ->
         let t = aux t in
-        if SolverOpt.opt_simp then (
+        if SolverOpt.opt_simp || SolverOpt.opt_kanon then (
           match ct with
           | Sctypes.Integer _ ->
             let expanded = aux (IT.representable simp_ctxt.global.struct_decls ct t the_loc) in
+            let expanded =
+              if SolverOpt.opt_kanon then Kanon_bridge.simplify expanded else expanded
+            in
             (match IT.get_term expanded with
              | Const (Bool _) -> expanded
              | _ -> IT (Representable (ct, t), the_bt, the_loc))
-          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte ->
+          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte when SolverOpt.opt_simp ->
             aux (IT.representable simp_ctxt.global.struct_decls ct t the_loc)
           | _ -> IT (Representable (ct, t), the_bt, the_loc))
         else
           IT (Representable (ct, t), the_bt, the_loc)
       | Good (ct, t) ->
         let t = aux t in
-        if SolverOpt.opt_simp then (
+        if SolverOpt.opt_simp || SolverOpt.opt_kanon then (
           match ct with
           | Sctypes.Integer _ ->
             let expanded = aux (IT.good_value simp_ctxt.global.struct_decls ct t the_loc) in
+            let expanded =
+              if SolverOpt.opt_kanon then Kanon_bridge.simplify expanded else expanded
+            in
             (match IT.get_term expanded with
              | Const (Bool _) -> expanded
              | _ -> IT (Good (ct, t), the_bt, the_loc))
-          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte ->
+          | Sctypes.Pointer _ | Sctypes.Void | Sctypes.Byte when SolverOpt.opt_simp ->
             aux (IT.good_value simp_ctxt.global.struct_decls ct t the_loc)
           | _ -> IT (Good (ct, t), the_bt, the_loc))
         else
@@ -944,6 +950,11 @@ module IndexTerms = struct
       | _ ->
         (* FIXME: it's problematic that some term shapes aren't even explored *)
         it
+
+
+  let simp ?(inline_functions = false) simp_ctxt it =
+    let it = simp_core ~inline_functions simp_ctxt it in
+    if SolverOpt.opt_kanon then Kanon_bridge.simplify it else it
 
 
   let simp_flatten simp_ctxt term =
