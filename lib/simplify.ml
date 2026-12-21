@@ -580,7 +580,8 @@ module IndexTerms = struct
           | IT (Const (Bool false), _, _), _ -> IT (Const (Bool true), the_bt, the_loc)
           | _, IT (Const (Bool true), _, _) -> IT (Const (Bool true), the_bt, the_loc)
           | IT (Const (Bool true), _, _), _ -> b
-          | _, IT (Const (Bool false), _, _) -> aux (not_ a the_loc)
+          | _, IT (Const (Bool false), _, _) ->
+            if SolverOpt.opt_simp then aux (not_ a the_loc) else not_ a the_loc
           | _ -> IT (Binop (Implies, a, b), the_bt, the_loc))
       | Unop (op, a) ->
         let a = aux a in
@@ -868,12 +869,13 @@ module IndexTerms = struct
       | SizeOf ct -> int_lit_ (Memory.size_of_ctype ct) Memory.size_bt the_loc
       | Representable (ct, t) ->
         let t = aux t in
-        if SolverOpt.opt_simp || SolverOpt.opt_kanon then (
+        let kanon_active = SolverOpt.opt_kanon && Kanon_bridge.rules_enabled () in
+        if SolverOpt.opt_simp || kanon_active then (
           match ct with
           | Sctypes.Integer _ ->
             let expanded = aux (IT.representable simp_ctxt.global.struct_decls ct t the_loc) in
             let expanded =
-              if SolverOpt.opt_kanon then Kanon_bridge.simplify expanded else expanded
+              if kanon_active then Kanon_bridge.simplify expanded else expanded
             in
             (match IT.get_term expanded with
              | Const (Bool _) -> expanded
@@ -885,12 +887,13 @@ module IndexTerms = struct
           IT (Representable (ct, t), the_bt, the_loc)
       | Good (ct, t) ->
         let t = aux t in
-        if SolverOpt.opt_simp || SolverOpt.opt_kanon then (
+        let kanon_active = SolverOpt.opt_kanon && Kanon_bridge.rules_enabled () in
+        if SolverOpt.opt_simp || kanon_active then (
           match ct with
           | Sctypes.Integer _ ->
             let expanded = aux (IT.good_value simp_ctxt.global.struct_decls ct t the_loc) in
             let expanded =
-              if SolverOpt.opt_kanon then Kanon_bridge.simplify expanded else expanded
+              if kanon_active then Kanon_bridge.simplify expanded else expanded
             in
             (match IT.get_term expanded with
              | Const (Bool _) -> expanded

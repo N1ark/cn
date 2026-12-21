@@ -96,17 +96,57 @@ let rec preferred_sign tbl (k : KT.t) : BT.sign =
   | _ -> BT.Unsigned
 
 
+let kanon_comm_enabled : bool =
+  let x = KVar.mk_var 0 KT.TBool in
+  let y = KVar.mk_var 1 KT.TBool in
+  KT.equal_t (KB.and_ x y) (KB.and_ y x)
+
+
+let kanon_eq_same_enabled : bool =
+  let x = KVar.mk_var 0 KT.TBool in
+  KT.equal_t (KB.eq x x) KB.v_true
+
+
+let kanon_ite_const_enabled : bool =
+  let x = KVar.mk_var 0 KT.TBool in
+  let y = KVar.mk_var 1 KT.TBool in
+  KT.equal_t (KB.ite KB.v_true x y) x
+
+
+let kanon_extract_full_enabled : bool =
+  let x = KVar.mk_var 0 (KT.TBitVector 8) in
+  KT.equal_t (KBv.extract Z.zero (Z.of_int 7) x) x
+
+
+let kanon_const_fold_enabled : bool =
+  KT.equal_t (KB.not_ KB.v_true) KB.v_false
+
+
+let rules_enabled () : bool =
+  kanon_comm_enabled
+  || kanon_eq_same_enabled
+  || kanon_ite_const_enabled
+  || kanon_extract_full_enabled
+  || kanon_const_fold_enabled
+
+
 let order_comm_pair a b =
-  match (IT.is_const a, IT.is_const b) with
-  | Some _, None -> (b, a)
-  | _ -> (a, b)
+  if not kanon_comm_enabled then
+    (a, b)
+  else (
+    match (IT.is_const a, IT.is_const b) with
+    | Some _, None -> (b, a)
+    | _ -> (a, b))
 
 
 let order_eq_pair a b =
-  match (IT.is_sym a, IT.is_sym b) with
-  | None, Some _ -> (b, a)
-  | Some _, None -> (a, b)
-  | _ -> order_comm_pair a b
+  if not kanon_comm_enabled then
+    (a, b)
+  else (
+    match (IT.is_sym a, IT.is_sym b) with
+    | None, Some _ -> (b, a)
+    | Some _, None -> (a, b)
+    | _ -> order_comm_pair a b)
 
 
 let rec of_kanon tbl loc (target_bt : BT.t) (k : KT.t) : IT.t =
@@ -354,13 +394,16 @@ let rec to_kanon tbl (it : IT.t) : KT.t =
     | None -> assert false
   in
   let cast_bv ~from_sign ~from_w ~to_w a =
-    let ka = to_kanon tbl a in
-    if to_w = from_w then
-      ka
-    else if to_w < from_w then
-      KBv.extract Z.zero (Z.of_int (to_w - 1)) ka
-    else
-      KBv.bv_extend (BT.equal_sign from_sign BT.Signed) (Z.of_int (to_w - from_w)) ka
+    if to_w = from_w && not kanon_extract_full_enabled then
+      fallback ()
+    else (
+      let ka = to_kanon tbl a in
+      if to_w = from_w then
+        ka
+      else if to_w < from_w then
+        KBv.extract Z.zero (Z.of_int (to_w - 1)) ka
+      else
+        KBv.bv_extend (BT.equal_sign from_sign BT.Signed) (Z.of_int (to_w - from_w)) ka)
   in
   match (IT.get_term it, bt) with
   | Terms.Const (Terms.Bool b), BT.Bool -> KB.mk_bool b
@@ -378,7 +421,7 @@ let rec to_kanon tbl (it : IT.t) : KT.t =
      | BT.Bool, BT.Bool -> KB.eq (to_kanon tbl a) (to_kanon tbl b)
      | BT.Bits (_, w1), BT.Bits (_, w2) when w1 > 0 && w1 = w2 ->
        KB.eq (to_kanon tbl a) (to_kanon tbl b)
-     | _ -> if IT.equal a b then KB.v_true else fallback ())
+     | _ -> if kanon_eq_same_enabled && IT.equal a b then KB.v_true else fallback ())
   | Terms.Binop (Terms.LT, a, b), BT.Bool ->
     (match (IT.get_bt a, IT.get_bt b) with
      | BT.Bits (s1, w1), BT.Bits (s2, w2) when w1 > 0 && w1 = w2 && BT.equal_sign s1 s2 ->
@@ -522,10 +565,10 @@ let rec simplify (it : IT.t) : IT.t =
         let t' = simplify t in
         let e' = simplify e in
         (match IT.get_term c' with
-         | Terms.Const (Terms.Bool true) ->
+         | Terms.Const (Terms.Bool true) when kanon_ite_const_enabled ->
            SolverOpt.Stats.inc SolverOpt.Stats.kanon_rewrites;
            t'
-         | Terms.Const (Terms.Bool false) ->
+         | Terms.Const (Terms.Bool false) when kanon_ite_const_enabled ->
            SolverOpt.Stats.inc SolverOpt.Stats.kanon_rewrites;
            e'
          | _ ->

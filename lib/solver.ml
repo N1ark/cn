@@ -1300,16 +1300,6 @@ let make globals variable_bindings =
       (get_cts ())
       (0, CTypeMap.empty, IntMap.empty)
   in
-  let any_opt =
-    SolverOpt.opt_left_unsat
-    || SolverOpt.opt_cache
-    || SolverOpt.opt_coi
-    || SolverOpt.opt_reset
-    || SolverOpt.opt_simp
-    || SolverOpt.opt_kanon
-    || SolverOpt.opt_eq
-    || SolverOpt.opt_trivial_model
-  in
   let mk_model_solver () =
     let msmt = SMT.new_solver model_cfg in
     List.iter (SMT.ack_command msmt) (SMT.incremental model_cfg);
@@ -1318,7 +1308,7 @@ let make globals variable_bindings =
     msmt
   in
   let model_smt_solver =
-    if any_opt then
+    if SolverOpt.opt_lazy_model_solver then
       lazy (mk_model_solver ())
     else
       Lazy.from_val (mk_model_solver ())
@@ -1482,7 +1472,13 @@ let assume solver lc =
   match lc with
   | LC.T it ->
     let f = !(solver.cur_frame) in
-    let track = lazy_mode || SolverOpt.opt_cache || SolverOpt.opt_eq in
+    let track =
+      lazy_mode
+      || SolverOpt.opt_cache
+      || SolverOpt.opt_eq
+      || SolverOpt.opt_trivial_model
+      || SolverOpt.opt_dedup
+    in
     let is_dup =
       if track then SolverOpt.ITSet.mem it f.assumed_set else false
     in
@@ -1523,9 +1519,9 @@ let assume solver lc =
                   Hashtbl.replace idx.by_sym n (item :: prev))
                syms;
              if always_rel then
-               solver.coi_idx <- Some { idx with always_rel_items = item :: idx.always_rel_items }));
-      if not lazy_mode then
-        ack_command solver (SMT.assume (translate_term solver it)))
+               solver.coi_idx <- Some { idx with always_rel_items = item :: idx.always_rel_items })));
+    if (not lazy_mode) && not (is_dup && SolverOpt.opt_dedup) then
+      ack_command solver (SMT.assume (translate_term solver it))
   | Forall _ -> ()
 
 
@@ -1636,6 +1632,12 @@ let run_lazy_smt_check solver (items : assumed_item list) (qs : (Sym.t * BT.t) l
 
 let false_it_const = IT.bool_ false (Locations.other __LOC__)
 
+let record_smt_outcome = function
+  | SMT.Unsat -> SolverOpt.Stats.inc SolverOpt.Stats.smt_unsat
+  | SMT.Sat -> SolverOpt.Stats.inc SolverOpt.Stats.smt_sat
+  | SMT.Unknown -> SolverOpt.Stats.inc SolverOpt.Stats.smt_unknown
+
+
 (* Check each disconnected unchecked component independently, using the alpha cache! *)
 let ensure_unrelated_sat solver (all_assums : assumed_item list) (slice : assumed_item list) =
   let in_slice = Hashtbl.create (max 8 (List.length slice)) in
@@ -1713,6 +1715,7 @@ let ensure_unrelated_sat solver (all_assums : assumed_item list) (slice : assume
               SMT.Sat)
             else (
               let r = run_lazy_smt_check solver comp [] [] in
+              record_smt_outcome r;
               (match r with
                | SMT.Unsat -> Option.iter (fun k -> cache_insert k `True) comp_key_opt
                | SMT.Sat -> Option.iter (fun k -> cache_insert k `False) comp_key_opt
@@ -1735,12 +1738,6 @@ let ensure_unrelated_sat solver (all_assums : assumed_item list) (slice : assume
             check_components rest)
   in
   check_components unchecked_outside
-
-
-let record_smt_outcome = function
-  | SMT.Unsat -> SolverOpt.Stats.inc SolverOpt.Stats.smt_unsat
-  | SMT.Sat -> SolverOpt.Stats.inc SolverOpt.Stats.smt_sat
-  | SMT.Unknown -> SolverOpt.Stats.inc SolverOpt.Stats.smt_unknown
 
 
 let make_full_lazy_cmds solver (all_assums : assumed_item list) qs extra_terms =
@@ -1804,7 +1801,10 @@ let provable_or_unknown ~loc ~solver ~assumptions ~simp_ctxt lc =
       else (
         let { qs; expr; extra } = reduce_goal assumptions lc in
         let all_assums =
-          if lazy_mode || SolverOpt.opt_cache then get_all_assumptions solver else []
+          if lazy_mode || SolverOpt.opt_cache || SolverOpt.opt_trivial_model then
+            get_all_assumptions solver
+          else
+            []
         in
         let slice =
           if SolverOpt.opt_coi then (
@@ -1917,30 +1917,54 @@ let provable_or_unknown ~loc ~solver ~assumptions ~simp_ctxt lc =
               record_model solver cmds_lazy qs;
               `Unknown)
           else (
-            push solver;
-            List.iter (declare_variable solver) qs;
-            List.iter (fun t -> assume solver (T t)) (not_ expr loc :: extra);
-            let snapshot_cmds = get_commands solver in
-            let cmds = lazy (List.rev snapshot_cmds) in
-            let answer =
-              match if !inc_enabled then timed_smt_check solver.smt_solver else Unknown with
-              | Unknown -> check_new_solver solver.smt_solver.config (Lazy.force cmds)
-              | a -> a
-            in
-            record_smt_outcome answer;
-            pop solver 1;
-            match answer with
-            | Unsat ->
-              Option.iter (fun k -> cache_insert k `True) cache_key_opt;
-              `True
-            | Sat ->
+            let query_terms = not_ expr loc :: extra in
+            if SolverOpt.opt_trivial_model
+               && SolverOpt.TrivialModel.check_sat
+                    ~globals:solver.globals
+                    (List.rev_append (List.map (fun a -> a.it) all_assums) query_terms)
+            then (
+              SolverOpt.Stats.inc SolverOpt.Stats.trivial_model_hits;
               Option.iter (fun k -> cache_insert k `False) cache_key_opt;
               mark_known_sat solver;
+              let base_cmds = get_commands solver in
+              let mk_q_decl (sym, bt) =
+                SMT.declare_fun (CN_Names.fn_name sym) [] (translate_base_type bt)
+              in
+              let cmds =
+                lazy
+                  (List.rev base_cmds
+                   @ List.map mk_q_decl qs
+                   @ List.map
+                       (fun t -> SMT.assume (translate_term solver t))
+                       query_terms)
+              in
               record_model solver cmds qs;
-              `False
-            | Unknown ->
-              record_model solver cmds qs;
-              `Unknown)))
+              `False)
+            else (
+              push solver;
+              List.iter (declare_variable solver) qs;
+              List.iter (fun t -> assume solver (T t)) query_terms;
+              let snapshot_cmds = get_commands solver in
+              let cmds = lazy (List.rev snapshot_cmds) in
+              let answer =
+                match if !inc_enabled then timed_smt_check solver.smt_solver else Unknown with
+                | Unknown -> check_new_solver solver.smt_solver.config (Lazy.force cmds)
+                | a -> a
+              in
+              record_smt_outcome answer;
+              pop solver 1;
+              match answer with
+              | Unsat ->
+                Option.iter (fun k -> cache_insert k `True) cache_key_opt;
+                `True
+              | Sat ->
+                Option.iter (fun k -> cache_insert k `False) cache_key_opt;
+                mark_known_sat solver;
+                record_model solver cmds qs;
+                `False
+              | Unknown ->
+                record_model solver cmds qs;
+                `Unknown))))
 
 
 (** The main way to query the solver. *)

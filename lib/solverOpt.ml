@@ -4,10 +4,11 @@ module BT = BaseTypes
 module ITMap = Map.Make (IT)
 module ITSet = Set.Make (IT)
 
-let env_flag name =
+let env_flag ?(default = false) name =
   match Sys.getenv_opt name with
   | Some ("1" | "true" | "TRUE" | "yes") -> true
-  | _ -> false
+  | Some ("0" | "false" | "FALSE" | "no") -> false
+  | _ -> default
 
 
 let opt_left_unsat = env_flag "CN_OPT_LEFT_UNSAT"
@@ -28,7 +29,11 @@ let opt_eq = env_flag "CN_OPT_EQ"
 
 let opt_trivial_model = env_flag "CN_OPT_TRIVIAL_MODEL"
 
-let opt_conservative_unknown = env_flag "CN_OPT_CONSERVATIVE_UNKNOWN"
+let opt_lazy_model_solver = env_flag "CN_OPT_LAZY_MODEL_SOLVER"
+
+let opt_dedup = env_flag "CN_OPT_DEDUP"
+
+let opt_conservative_unknown = env_flag ~default:true "CN_OPT_CONSERVATIVE_UNKNOWN"
 
 let stats_file = Sys.getenv_opt "CN_STATS_FILE"
 
@@ -127,7 +132,19 @@ module Stats = struct
 
   let () =
     match stats_file with
-    | Some path when not (String.equal path "") -> at_exit (fun () -> dump_to_file path)
+    | Some path when not (String.equal path "") ->
+      at_exit (fun () -> dump_to_file path);
+      let prev = ref Sys.Signal_default in
+      let handle signum =
+        dump_to_file path;
+        match !prev with
+        | Sys.Signal_handle f -> f signum
+        | Sys.Signal_default ->
+          Sys.set_signal signum Sys.Signal_default;
+          Unix.kill (Unix.getpid ()) signum
+        | Sys.Signal_ignore -> ()
+      in
+      prev := Sys.signal Sys.sigterm (Sys.Signal_handle handle)
     | _ -> ()
 end
 
@@ -136,6 +153,24 @@ end
 (* ---------------------------------------------------------------------------*)
 
 let default_sentinel_sym = Sym.fresh "__cn_opt_default_sentinel"
+
+let mul_nosmt_sym = Sym.fresh "__cn_opt_mul_nosmt"
+
+let div_nosmt_sym = Sym.fresh "__cn_opt_div_nosmt"
+
+let exp_nosmt_sym = Sym.fresh "__cn_opt_exp_nosmt"
+
+let rem_nosmt_sym = Sym.fresh "__cn_opt_rem_nosmt"
+
+let mod_nosmt_sym = Sym.fresh "__cn_opt_mod_nosmt"
+
+let bw_clz_nosmt_sym = Sym.fresh "__cn_opt_bw_clz_nosmt"
+
+let bw_ctz_nosmt_sym = Sym.fresh "__cn_opt_bw_ctz_nosmt"
+
+let bw_ffs_nosmt_sym = Sym.fresh "__cn_opt_bw_ffs_nosmt"
+
+let bw_fls_nosmt_sym = Sym.fresh "__cn_opt_bw_fls_nosmt"
 
 let compute_uninterp_fns (globals : Global.t) : Sym.Set.t =
   let open Definition.Function in
@@ -172,19 +207,27 @@ let compute_uninterp_fns (globals : Global.t) : Sym.Set.t =
 let term_symbols ~uninterp_fns (it : IT.t) : Sym.Set.t * bool =
   let fvs = IT.free_vars it in
   let preds = Sym.Set.inter (IT.preds_of it) uninterp_fns in
-  let has_default =
+  let extra_syms =
     IT.fold_subterms
       (fun _ acc t ->
-         acc
-         ||
          match IT.get_term t with
-         | Terms.Const (Terms.Default _) -> true
-         | _ -> false)
-      false
+         | Terms.Const (Terms.Default _) -> Sym.Set.add default_sentinel_sym acc
+         | Terms.Binop (Terms.MulNoSMT, _, _) -> Sym.Set.add mul_nosmt_sym acc
+         | Terms.Binop (Terms.DivNoSMT, _, _) -> Sym.Set.add div_nosmt_sym acc
+         | Terms.Binop (Terms.ExpNoSMT, _, _) -> Sym.Set.add exp_nosmt_sym acc
+         | Terms.Binop (Terms.RemNoSMT, _, _) -> Sym.Set.add rem_nosmt_sym acc
+         | Terms.Binop (Terms.ModNoSMT, _, _) -> Sym.Set.add mod_nosmt_sym acc
+         | Terms.Unop (Terms.BW_CLZ_NoSMT, _) -> Sym.Set.add bw_clz_nosmt_sym acc
+         | Terms.Unop (Terms.BW_CTZ_NoSMT, _) -> Sym.Set.add bw_ctz_nosmt_sym acc
+         | Terms.Unop (Terms.BW_FFS_NoSMT, _) ->
+           Sym.Set.add bw_ffs_nosmt_sym (Sym.Set.add bw_ctz_nosmt_sym acc)
+         | Terms.Unop (Terms.BW_FLS_NoSMT, _) ->
+           Sym.Set.add bw_fls_nosmt_sym (Sym.Set.add bw_clz_nosmt_sym acc)
+         | _ -> acc)
+      Sym.Set.empty
       it
   in
-  let syms = Sym.Set.union fvs preds in
-  let syms = if has_default then Sym.Set.add default_sentinel_sym syms else syms in
+  let syms = Sym.Set.union (Sym.Set.union fvs preds) extra_syms in
   (syms, Sym.Set.is_empty syms)
 
 
