@@ -28,6 +28,8 @@ let opt_eq = env_flag "CN_OPT_EQ"
 
 let opt_trivial_model = env_flag "CN_OPT_TRIVIAL_MODEL"
 
+let opt_conservative_unknown = env_flag "CN_OPT_CONSERVATIVE_UNKNOWN"
+
 let stats_file = Sys.getenv_opt "CN_STATS_FILE"
 
 (* ---------------------------------------------------------------------------*)
@@ -67,6 +69,16 @@ module Stats = struct
 
   let kanon_rewrites = ref 0
 
+  let unrelated_checks = ref 0
+
+  let unrelated_sat = ref 0
+
+  let unrelated_unsat = ref 0
+
+  let unrelated_unknown = ref 0
+
+  let unrelated_skipped_cached = ref 0
+
   let inc r = r := !r + 1
 
   let add_smt_time dt = smt_time_s := !smt_time_s +. dt
@@ -96,6 +108,11 @@ module Stats = struct
           ("coi_total_assumptions", `Int !coi_total_assumptions);
           ("coi_kept_assumptions", `Int !coi_kept_assumptions);
           ("kanon_rewrites", `Int !kanon_rewrites);
+          ("unrelated_checks", `Int !unrelated_checks);
+          ("unrelated_sat", `Int !unrelated_sat);
+          ("unrelated_unsat", `Int !unrelated_unsat);
+          ("unrelated_unknown", `Int !unrelated_unknown);
+          ("unrelated_skipped_cached", `Int !unrelated_skipped_cached);
           ("total_time_s", `Float total_time_s)
         ]
     in

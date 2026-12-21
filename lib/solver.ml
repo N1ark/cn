@@ -1691,13 +1691,16 @@ let ensure_unrelated_sat solver (all_assums : assumed_item list) (slice : assume
           else
             None
         in
+        SolverOpt.Stats.inc SolverOpt.Stats.unrelated_checks;
         let comp_res =
           match Option.bind comp_key_opt (Hashtbl.find_opt query_cache) with
           | Some `True ->
             SolverOpt.Stats.inc SolverOpt.Stats.cache_hits;
+            SolverOpt.Stats.inc SolverOpt.Stats.unrelated_skipped_cached;
             SMT.Unsat
           | Some `False ->
             SolverOpt.Stats.inc SolverOpt.Stats.cache_hits;
+            SolverOpt.Stats.inc SolverOpt.Stats.unrelated_skipped_cached;
             SMT.Sat
           | None ->
             if SolverOpt.opt_trivial_model
@@ -1717,11 +1720,19 @@ let ensure_unrelated_sat solver (all_assums : assumed_item list) (slice : assume
               r)
         in
         match comp_res with
-        | SMT.Unsat -> SMT.Unsat
+        | SMT.Unsat ->
+          SolverOpt.Stats.inc SolverOpt.Stats.unrelated_unsat;
+          SMT.Unsat
         | SMT.Sat ->
+          SolverOpt.Stats.inc SolverOpt.Stats.unrelated_sat;
           List.iter (fun x -> x.checked <- true) comp;
           check_components rest
-        | SMT.Unknown -> check_components rest)
+        | SMT.Unknown ->
+          SolverOpt.Stats.inc SolverOpt.Stats.unrelated_unknown;
+          if SolverOpt.opt_conservative_unknown then
+            SMT.Unknown
+          else
+            check_components rest)
   in
   check_components unchecked_outside
 
@@ -1826,38 +1837,39 @@ let provable_or_unknown ~loc ~solver ~assumptions ~simp_ctxt lc =
           SolverOpt.Stats.inc SolverOpt.Stats.cache_hits;
           `True
         | Some `False ->
-          let unrelated_ok =
-            if SolverOpt.opt_coi then
-              match ensure_unrelated_sat solver all_assums slice with
-              | SMT.Unsat ->
-                mark_known_unsat solver;
-                false
-              | _ -> true
-            else
-              true
+          let mk_cmds_lazy () =
+            if lazy_mode then
+              make_full_lazy_cmds solver all_assums qs (not_ expr loc :: extra)
+            else (
+              let base_cmds = get_commands solver in
+              let mk_q_decl (sym, bt) =
+                SMT.declare_fun (CN_Names.fn_name sym) [] (translate_base_type bt)
+              in
+              lazy
+                (List.rev base_cmds
+                 @ List.map mk_q_decl qs
+                 @ List.map
+                     (fun t -> SMT.assume (translate_term solver t))
+                     (not_ expr loc :: extra)))
           in
-          if not unrelated_ok then
-            `True
-          else (
-            SolverOpt.Stats.inc SolverOpt.Stats.cache_hits;
-            mark_known_sat solver;
-            let cmds_lazy =
-              if lazy_mode then
-                make_full_lazy_cmds solver all_assums qs (not_ expr loc :: extra)
-              else (
-                let base_cmds = get_commands solver in
-                let mk_q_decl (sym, bt) =
-                  SMT.declare_fun (CN_Names.fn_name sym) [] (translate_base_type bt)
-                in
-                lazy
-                  (List.rev base_cmds
-                   @ List.map mk_q_decl qs
-                   @ List.map
-                       (fun t -> SMT.assume (translate_term solver t))
-                       (not_ expr loc :: extra)))
-            in
-            record_model solver cmds_lazy qs;
-            `False)
+          let unrelated_res =
+            if SolverOpt.opt_coi then
+              ensure_unrelated_sat solver all_assums slice
+            else
+              SMT.Sat
+          in
+          (match unrelated_res with
+           | SMT.Unsat ->
+             mark_known_unsat solver;
+             `True
+           | SMT.Unknown when SolverOpt.opt_conservative_unknown ->
+             record_model solver (mk_cmds_lazy ()) qs;
+             `Unknown
+           | SMT.Sat | SMT.Unknown ->
+             SolverOpt.Stats.inc SolverOpt.Stats.cache_hits;
+             mark_known_sat solver;
+             record_model solver (mk_cmds_lazy ()) qs;
+             `False)
         | None ->
           if lazy_mode then (
             let query_terms = not_ expr loc :: extra in
@@ -1881,23 +1893,25 @@ let provable_or_unknown ~loc ~solver ~assumptions ~simp_ctxt lc =
             | SMT.Sat ->
               if SolverOpt.opt_coi then List.iter (fun a -> a.checked <- true) slice;
               Option.iter (fun k -> cache_insert k `False) cache_key_opt;
-              let unrelated_ok =
+              let unrelated_res =
                 if SolverOpt.opt_coi then
-                  match ensure_unrelated_sat solver all_assums slice with
-                  | SMT.Unsat ->
-                    mark_known_unsat solver;
-                    false
-                  | _ -> true
+                  ensure_unrelated_sat solver all_assums slice
                 else
-                  true
+                  SMT.Sat
               in
-              if not unrelated_ok then
-                `True
-              else (
-                mark_known_sat solver;
-                let cmds_lazy = make_full_lazy_cmds solver all_assums qs query_terms in
-                record_model solver cmds_lazy qs;
-                `False)
+              (match unrelated_res with
+               | SMT.Unsat ->
+                 mark_known_unsat solver;
+                 `True
+               | SMT.Unknown when SolverOpt.opt_conservative_unknown ->
+                 let cmds_lazy = make_full_lazy_cmds solver all_assums qs query_terms in
+                 record_model solver cmds_lazy qs;
+                 `Unknown
+               | SMT.Sat | SMT.Unknown ->
+                 mark_known_sat solver;
+                 let cmds_lazy = make_full_lazy_cmds solver all_assums qs query_terms in
+                 record_model solver cmds_lazy qs;
+                 `False)
             | SMT.Unknown ->
               let cmds_lazy = make_full_lazy_cmds solver all_assums qs query_terms in
               record_model solver cmds_lazy qs;
